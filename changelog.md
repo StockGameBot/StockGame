@@ -15,7 +15,7 @@ SQLite schema versions match `db_schema.db_ver`. **Beta** began with [PR #162](h
 - `scripts/apply_missed_splits_2026_10_12.py` — one-off NXGL/NIVF reverse splits for 2026-10-12 (DB marker + per-pick applied keys; broad pick search + diagnostics when empty)
 - `scripts/apply_missed_split_nivf_2026_10_23.py` — one-off NIVF 1:8 reverse split for 2026-10-23 (includes picks already badged from Oct 12)
 - `/stock-leaderboard` lists priced stock picks as text, 10 per page. Same-ticker picks within 0.5 percentage points share one row and drop the fund label
-- `/game-stats` (moderators only) downloads a CSV of every stock pick in a game; `game_id` defaults to the live recurring game
+- `/game-stats` (administrator-only by default in Discord Integrations) downloads a CSV of every stock pick in a game; `game_id` defaults to the live recurring game
 - `/leaderboard` has a **Fund leaderboard** button next to Share that swaps to the fund performance image (cached) and back via **Return to leaderboard**
 - Ended recurring games keep their page images and fund embed for 7 days, then condense into one message with all page images, the fund image, and a small summary embed (top 3 players and top fund). Schema 0.2.9 adds `leaderboard_archived` / `leaderboard_archive_message_id`; games already ended at migration time are marked archived and left untouched
 - `scripts/repair_pasg_rmtx_merger.py` — one-off move of PASG picks to RMTX after the 2026-11-25 1:6 reverse split + symbol change (dry-run by default; never re-applies the split)
