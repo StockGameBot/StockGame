@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from helpers.affiliations import buy_stock_nudge
+
 if TYPE_CHECKING:
     from stocks import Frontend
 
@@ -62,7 +64,7 @@ def build_join_result_embed(
         )
     return discord.Embed(
         title="Game Joined",
-        description=f"You joined **{game_name}** (#{game_id}).",
+        description=f"You joined **{game_name}** (#{game_id}).\n\n{buy_stock_nudge()}",
         color=discord.Color.green(),
     )
 

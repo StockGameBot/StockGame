@@ -31,6 +31,7 @@ async def perform_recurring_join(interaction: discord.Interaction, game_id: str)
     import discord_bot as db
     from helpers import affiliation_views as av
     from helpers import game_invites as gi
+    from helpers.affiliations import buy_stock_nudge
 
     fe: Frontend = db.fe
     ephemeral = db.ephemeral_test
@@ -58,7 +59,7 @@ async def perform_recurring_join(interaction: discord.Interaction, game_id: str)
         )
         game_name = fe._get_game_name(game_id)
         title = "Game Joined Successfully"
-        description = f"You have joined **{game_name}** (#{game_id})."
+        description = f"You have joined **{game_name}** (#{game_id}).\n\n{buy_stock_nudge()}"
         status = "success"
         try:
             participants = fe.be.get_many_participants(

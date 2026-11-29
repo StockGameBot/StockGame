@@ -627,3 +627,59 @@ def test_portfolio_share_view_timeout_disables_share():
 
     asyncio.run(run())
 
+
+
+def test_fund_leaderboard_toggle_swaps_image_and_label(mocker):
+    import discord_bot as db
+
+    game = SimpleNamespace(id="FUND1", start_money=10_000, change_dollars=0, change_percent=0)
+    mocker.patch.object(db, "is_affiliations_enabled", return_value=True)
+    fund_png = mocker.patch.object(db, "_cached_fund_leaderboard_png", return_value=b"fund-png")
+
+    async def run():
+        view = db.UserLeaderboardView(
+            _interaction(),
+            [{
+                "game": game,
+                "title": "Fund Game",
+                "rank_page_count": 2,
+                "rank_pages": {0: _rank_page(1, 1, 5)},
+            }],
+            show_game_controls=False,
+        )
+        buttons = _buttons(view)
+        assert list(buttons) == [*_page_button_labels(), "Fund leaderboard", "Share"]
+        assert buttons["Fund leaderboard"].row == db.UserLeaderboardView._ROW_ACTIONS
+
+        click = _interaction()
+        await view._toggle_fund_view(click)
+        assert view.fund_view
+        fund_png.assert_called_once_with(game)
+        buttons = _buttons(view)
+        assert "Return to leaderboard" in buttons
+        assert all(buttons[label].disabled for label in _page_button_labels())
+        sent = click.edit_original_response.await_args.kwargs
+        assert sent["attachments"][0].filename == "fund_leaderboard_FUND1.png"
+
+        click = _interaction()
+        await view._toggle_fund_view(click)
+        assert not view.fund_view
+        assert "Fund leaderboard" in _buttons(view)
+        assert click.edit_original_response.await_args.kwargs["attachments"][0].filename == "page-1.png"
+
+    asyncio.run(run())
+
+
+def test_fund_leaderboard_png_is_cached(mocker):
+    import discord_bot as db
+
+    db.invalidate_leaderboard_cache()
+    game = SimpleNamespace(id="FUND2", start_money=10_000, change_dollars=5.0, change_percent=0.05)
+    mocker.patch.object(db.fe.be, "get_many_participants", return_value=())
+    render = mocker.patch.object(
+        db, "create_affiliation_performance_image", return_value=BytesIO(b"img"),
+    )
+    assert db._cached_fund_leaderboard_png(game) == b"img"
+    assert db._cached_fund_leaderboard_png(game) == b"img"
+    render.assert_called_once()
+    assert "FUND2:fund" in db._leaderboard_image_cache

@@ -5,7 +5,9 @@
 # BUILT-IN
 from datetime import datetime, timedelta
 import asyncio
+import hashlib
 import io
+import json
 import logging
 import os
 import sys
@@ -28,6 +30,7 @@ from helpers.views import (
     get_portfolio_generator,
 )
 from helpers.leaderboard_push import (
+    archive_ended_leaderboards,
     bot_can_push_to_channel,
     collect_player_picks,
     fingerprint_image_rows,
@@ -35,9 +38,12 @@ from helpers.leaderboard_push import (
 )
 from helpers.recurring_top_roles import sync_recurring_top_roles, strip_template_top_roles
 from helpers.recurring_leaderboard_image import get_recurring_generator
+from helpers.affiliation_performance_image import create_affiliation_performance_image
 from helpers import game_invites as gi
 from helpers.affiliations import (
     AFFILIATION_DISPLAY,
+    aggregate_affiliation_stats,
+    buy_stock_nudge,
     canonical_fund_filter,
     fund_choice_prompt,
     format_dollar_gain,
@@ -50,6 +56,7 @@ from helpers.stock_leaderboard import (
     format_stock_board_field,
 )
 from helpers import affiliation_views as av
+from helpers import game_stats_export as gse
 import helpers.autocomplete as ac
 from helpers.logging_setup import (
     attach_critical_dm_bot,
@@ -440,6 +447,7 @@ async def _run_update_and_push(
         apply_corporate_actions=apply_corporate_actions,
     )
     await push_all_recurring_leaderboards(bot, fe, name_resolver=resolve_player_name)
+    await archive_ended_leaderboards(bot, fe, name_resolver=resolve_player_name)
     await sync_recurring_top_roles(bot, fe)
 
 
@@ -1641,7 +1649,7 @@ async def join_game(
 
         game_name = fe._get_game_name(game_id)
         title = "Game Joined Successfully"
-        description = f"You have joined **{game_name}** (#{game_id})."
+        description = f"You have joined **{game_name}** (#{game_id}).\n\n{buy_stock_nudge()}"
         status = 'success'
         participant_status = 'active'
         try:
@@ -2647,6 +2655,7 @@ async def update(
                 enforce_permissions=False,
             )
             await push_all_recurring_leaderboards(bot, fe, name_resolver=resolve_player_name)
+            await archive_ended_leaderboards(bot, fe, name_resolver=resolve_player_name)
             await sync_recurring_top_roles(bot, fe)
         embed.title = "Success"
         embed.description = f"All games have been successfully updated"
@@ -3172,11 +3181,21 @@ class UserLeaderboardView(discord.ui.View):
         self.affiliation_game_id = affiliation_game_id
         self.fund = fund
         self.affiliation_chosen_games: set[str] = set()
+        self.fund_view = False
         self._sync_buttons()
 
     @property
     def current_game(self) -> dict:
         return self.games[self.game_index]
+
+    def _current_game_has_funds(self) -> bool:
+        game_data = self.current_game
+        if "funds_enabled" not in game_data:
+            game = game_data.get("game")
+            game_data["funds_enabled"] = bool(
+                game is not None and is_affiliations_enabled(fe.be, game)
+            )
+        return bool(game_data["funds_enabled"])
 
     @property
     def rank_pages(self) -> dict[int, dict]:
@@ -3217,9 +3236,11 @@ class UserLeaderboardView(discord.ui.View):
 
     def _sync_buttons(self) -> None:
         self.clear_items()
+        if self.fund_view and not self._current_game_has_funds():
+            self.fund_view = False
 
-        on_first_page = self.rank_page_index <= 0
-        on_last_page = self.rank_page_index >= self.rank_page_count - 1
+        on_first_page = self.fund_view or self.rank_page_index <= 0
+        on_last_page = self.fund_view or self.rank_page_index >= self.rank_page_count - 1
 
         first_page = discord.ui.Button(
             label="First page",
@@ -3293,6 +3314,15 @@ class UserLeaderboardView(discord.ui.View):
             join_btn.callback = self._join_game  # type: ignore[method-assign]
             self.add_item(join_btn)
 
+        if self._current_game_has_funds():
+            fund_btn = discord.ui.Button(
+                label="Return to leaderboard" if self.fund_view else "Fund leaderboard",
+                style=discord.ButtonStyle.secondary,
+                row=self._ROW_ACTIONS,
+            )
+            fund_btn.callback = self._toggle_fund_view  # type: ignore[method-assign]
+            self.add_item(fund_btn)
+
         share = discord.ui.Button(
             label="Share",
             style=discord.ButtonStyle.success,
@@ -3300,6 +3330,10 @@ class UserLeaderboardView(discord.ui.View):
         )
         share.callback = self._share  # type: ignore[method-assign]
         self.add_item(share)
+
+    async def _toggle_fund_view(self, interaction: discord.Interaction) -> None:
+        self.fund_view = not self.fund_view
+        await self._edit(interaction)
 
     async def _choose_affiliation(self, interaction: discord.Interaction) -> None:
         if self.affiliation_game_id is None:
@@ -3348,6 +3382,14 @@ class UserLeaderboardView(discord.ui.View):
     async def _share(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True)
         await self.prepare()
+        if self.fund_view and "fund_png" in self.current_game:
+            await _post_shared_image(
+                interaction,
+                png_bytes=self.current_game["fund_png"],
+                filename=self._fund_filename(),
+                context=f"Fund leaderboard | {self.current_game.get('title', 'Game')}",
+            )
+            return
         page = self.rank_pages[self.rank_page_index]
         await _post_shared_image(
             interaction,
@@ -3355,6 +3397,10 @@ class UserLeaderboardView(discord.ui.View):
             filename=page["filename"],
             context=self._share_context(),
         )
+
+    def _fund_filename(self) -> str:
+        game = self.current_game.get("game")
+        return f"fund_leaderboard_{getattr(game, 'id', 'game')}.png"
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id == self.interaction.user.id:
@@ -3378,6 +3424,12 @@ class UserLeaderboardView(discord.ui.View):
         footer_parts = []
         if self.show_game_controls:
             footer_parts.append(f"Game {self.game_index + 1} of {len(self.games)}")
+        if self.fund_view and "fund_png" in game:
+            footer_parts.append("Fund leaderboard")
+            embed.set_footer(text=" | ".join(footer_parts))
+            filename = self._fund_filename()
+            embed.set_image(url=f"attachment://{filename}")
+            return embed, discord.File(io.BytesIO(game["fund_png"]), filename=filename)
         footer_parts.append(
             f"Leaderboard page {self.rank_page_index + 1} of {self.rank_page_count}"
         )
@@ -3392,7 +3444,12 @@ class UserLeaderboardView(discord.ui.View):
         return embed, file
 
     async def prepare(self) -> None:
-        """Generate only the currently selected rank page."""
+        """Generate only the currently selected rank page (and fund PNG when shown)."""
+        if self.fund_view and self._current_game_has_funds():
+            game = self.current_game["game"]
+            self.current_game["fund_png"] = await asyncio.to_thread(
+                _cached_fund_leaderboard_png, game,
+            )
         if self.rank_page_index in self.rank_pages:
             return
         self.rank_pages[self.rank_page_index] = await _build_rank_page(
@@ -3579,6 +3636,40 @@ def _cached_game_info_leaderboard_png(
             game_data, processed_leaderboard
         )
     data = buf.getvalue()
+    _store_leaderboard_cache(cache_key, data, fingerprint)
+    return data
+
+
+def _fund_leaderboard_cache_key(game_id: Any) -> str:
+    return f"{game_id}:fund"
+
+
+def _cached_fund_leaderboard_png(game) -> bytes:
+    """Fund performance PNG for ``game`` (same image as the channel push), cached."""
+    try:
+        participants = fe.be.get_many_participants(game_id=game.id, status="active")
+    except LookupError:
+        participants = ()
+    stats = aggregate_affiliation_stats(participants, float(game.start_money))
+    overall_dollars = float(game.change_dollars or 0)
+    overall_percent = float(game.change_percent or 0)
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {"stats": stats, "dollars": overall_dollars, "percent": overall_percent},
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    cache_key = _fund_leaderboard_cache_key(game.id)
+    now = time.monotonic()
+    cached = _leaderboard_image_cache.get(cache_key)
+    if cached and cached[1] == fingerprint and (now - cached[2]) < _LEADERBOARD_CACHE_TTL_SEC:
+        return cached[0]
+    data = create_affiliation_performance_image(
+        overall_dollars=overall_dollars,
+        overall_percent=overall_percent,
+        affiliation_stats=stats,
+    ).getvalue()
     _store_leaderboard_cache(cache_key, data, fingerprint)
     return data
 
@@ -3864,7 +3955,7 @@ def _leaderboard_browse_games(user_id: int) -> list[tuple[Any, int]]:
 )
 @app_commands.describe(
     game_id="Optional game name or ID; leave blank to browse your games",
-    fund="Optional fund to show, including Independent. Cosmetic filter only",
+    fund="Optional fund to show, including Independent",
 )
 async def leaderboard_cmd(
     interaction: discord.Interaction,
@@ -4930,6 +5021,81 @@ async def logs(
         ephemeral=ephemeral_test,
     )
 
+
+@bot.tree.command(name="game-stats", description="Download a CSV of every stock pick in a game (Admin)")
+@app_commands.default_permissions()
+@app_commands.autocomplete(game_id=ac.leaderboard_games_autocomplete)
+@app_commands.describe(
+    game_id="Game ID (optional; defaults to the live monthly game)",
+)
+async def game_stats_cmd(
+    interaction: discord.Interaction,
+    game_id: str | None = None,
+):
+    if not is_moderator(interaction):
+        await interaction.response.send_message(
+            embed=simple_embed(
+                status='failed',
+                title='Not Allowed',
+                desc='Only moderators in the home server can export game stats.',
+            ),
+            ephemeral=True,
+        )
+        return
+    await interaction.response.defer(ephemeral=True)
+
+    if game_id:
+        game_id = str(game_id).strip()
+    else:
+        live_ids = await asyncio.to_thread(gse.live_recurring_game_ids, fe.be)
+        if len(live_ids) != 1:
+            desc = (
+                "No live monthly game found. Pass `game_id`."
+                if not live_ids
+                else "Several live games match. Pass `game_id`:\n"
+                + "\n".join(f"- **{gid}**" for gid in live_ids)
+            )
+            await interaction.followup.send(
+                embed=simple_embed(status='failed', title='Which game?', desc=desc),
+                ephemeral=True,
+            )
+            return
+        game_id = live_ids[0]
+
+    try:
+        game = await asyncio.to_thread(fe.be.get_game, game_id)
+    except LookupError:
+        await interaction.followup.send(
+            embed=simple_embed(status='failed', title='Game not found', desc=f'No game with ID `{game_id}`.'),
+            ephemeral=True,
+        )
+        return
+
+    user_ids = await asyncio.to_thread(gse.game_stats_user_ids, fe.be.sql.db, str(game.id))
+    names: dict[int, str] = {}
+    for uid in user_ids:
+        try:
+            names[uid] = await resolve_player_name(uid, interaction.guild)
+        except Exception:
+            logger.debug("game-stats name lookup failed for %s", uid)
+
+    data, count = await asyncio.to_thread(
+        gse.build_game_stats_csv, fe.be, str(game.id), display_names=names,
+    )
+    max_bytes = 8 * 1024 * 1024
+    truncated = len(data) > max_bytes
+    if truncated:
+        data = data[:max_bytes]
+    filename = f"game-stats-{game.id}-{datetime.now().strftime('%Y%m%d')}.csv"
+    desc = f"**{game.name}** (`{game.id}`): {count} pick row(s)."
+    if truncated:
+        desc += "\nFile exceeded 8 MB and was truncated."
+    await interaction.followup.send(
+        embed=simple_embed(status='success', title='Game Stats', desc=desc),
+        file=discord.File(io.BytesIO(data), filename=filename),
+        ephemeral=True,
+    )
+
 def _quick_start_help_embed() -> discord.Embed:
     embed = discord.Embed(
         title="Stock Game Bot - Quick Start",
@@ -5021,7 +5187,8 @@ def _regular_help_embed(
                 "`/create-recurring-game` - Schedule a repeating competition and optional leaderboard push.\n"
                 "`/manage-recurring-games` - Pause, resume, delete, or configure recurring games.\n"
                 "`/update` - Force an immediate price, portfolio, and leaderboard update.\n"
-                "`/logs` - Download bot logs for troubleshooting."
+                "`/logs` - Download bot logs for troubleshooting.\n"
+                "`/game-stats` - Download a CSV of every stock pick in a game."
             ),
             inline=False,
         )

@@ -42,11 +42,23 @@ _ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets" / "affiliations"
 _ICON_CACHE: dict[tuple[str, int], Image.Image] = {}
 
 AFFILIATION_WARNING = (
-    "**Cosmetic only.** A fund is a name and badge on the leaderboard. "
-    "It does **not** change your stock picks, your portfolio, or your chances of winning.\n"
     "**Permanent:** once you choose, you **cannot switch**. "
     "You can skip for now and choose later, but you still cannot change it after that."
 )
+
+BUY_STOCK_GUILD_ID = 1358170062762283119
+BUY_STOCK_CHANNEL_ID = 1541448427257466960
+BUY_STOCK_CHANNEL_URL = (
+    f"https://discord.com/channels/{BUY_STOCK_GUILD_ID}/{BUY_STOCK_CHANNEL_ID}"
+)
+
+
+def buy_stock_nudge() -> str:
+    """Call-to-action shown after joining a game or choosing a fund."""
+    return (
+        f"👉 **Next step:** open [#stock-game]({BUY_STOCK_CHANNEL_URL}) "
+        "and run `/buy-stock` to fill your portfolio."
+    )
 
 
 def fund_choice_prompt(game_label: str) -> str:

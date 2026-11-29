@@ -14,6 +14,7 @@ from helpers.affiliations import (
     AFFILIATION_DISPLAY,
     AFFILIATION_KEYS,
     AFFILIATION_WORKING_CLASS,
+    buy_stock_nudge,
     fund_choice_prompt,
     is_affiliations_enabled,
     normalize_affiliation,
@@ -36,27 +37,22 @@ class AffiliationSelect(discord.ui.Select):
             discord.SelectOption(
                 label="Independent (no badge)",
                 value="__none__",
-                description="Cosmetic — same picks and odds as everyone else",
             ),
             discord.SelectOption(
                 label=AFFILIATION_DISPLAY[AFFILIATION_ATRIOC],
                 value=AFFILIATION_ATRIOC,
-                description="Cosmetic badge only",
             ),
             discord.SelectOption(
                 label=AFFILIATION_DISPLAY[AFFILIATION_DOUGDOUG],
                 value=AFFILIATION_DOUGDOUG,
-                description="Cosmetic badge only",
             ),
             discord.SelectOption(
                 label=AFFILIATION_DISPLAY[AFFILIATION_AIDEN],
                 value=AFFILIATION_AIDEN,
-                description="Cosmetic badge only",
             ),
             discord.SelectOption(
                 label=AFFILIATION_DISPLAY[AFFILIATION_WORKING_CLASS],
                 value=AFFILIATION_WORKING_CLASS,
-                description="Cosmetic badge only",
             ),
         ]
         super().__init__(
@@ -97,9 +93,8 @@ class AffiliationSelect(discord.ui.Select):
         self.disabled = True
         await interaction.response.edit_message(
             content=(
-                f"✅ Fund set to **{label}** for game **#{view.game_id}**.\n"
-                "**Cosmetic only.** This does not change your picks or your chances of winning. "
-                "You cannot switch funds after this."
+                f"✅ Fund set to **{label}** for game **#{view.game_id}**.\n\n"
+                f"{buy_stock_nudge()}"
             ),
             view=view,
         )

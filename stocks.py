@@ -487,7 +487,7 @@ class Backend:
         
         raise Exception('Failed to repair games', e)
         
-    def update_game(self, game_id:int | str, owner:Optional[int]=None, name:Optional[str]=None, start_date:Optional[str]=None, end_date:Optional[str]=None, status:Optional[str]=None, starting_money:Optional[float]=None, pick_date:Optional[str]=None, private_game:Optional[bool]=None, total_picks:Optional[int]=None, exclusive_picks:Optional[bool]=None, sell_during_game:Optional[bool]=None, update_frequency:Optional[dtv.UpdateFrequency]=None, aggregate_value:Optional[float]=None, change_dollars:Optional[float]=None, change_percent:Optional[float]=None, leaderboard_message_id:Optional[str]=None, clear_leaderboard_message:bool=False, top_roles_applied:Optional[bool]=None, leaderboard_final_pushed:Optional[bool]=None, clear_end_date:bool=False, clear_pick_date:bool=False):
+    def update_game(self, game_id:int | str, owner:Optional[int]=None, name:Optional[str]=None, start_date:Optional[str]=None, end_date:Optional[str]=None, status:Optional[str]=None, starting_money:Optional[float]=None, pick_date:Optional[str]=None, private_game:Optional[bool]=None, total_picks:Optional[int]=None, exclusive_picks:Optional[bool]=None, sell_during_game:Optional[bool]=None, update_frequency:Optional[dtv.UpdateFrequency]=None, aggregate_value:Optional[float]=None, change_dollars:Optional[float]=None, change_percent:Optional[float]=None, leaderboard_message_id:Optional[str]=None, clear_leaderboard_message:bool=False, top_roles_applied:Optional[bool]=None, leaderboard_final_pushed:Optional[bool]=None, clear_end_date:bool=False, clear_pick_date:bool=False, leaderboard_archived:Optional[bool]=None, leaderboard_archive_message_id:Optional[str]=None):
         """Update an existing game
         
         Args:
@@ -513,6 +513,8 @@ class Backend:
             leaderboard_final_pushed (Optional[bool], optional): Mark final standings push complete.
             clear_end_date (bool, optional): Remove the optional end date.
             clear_pick_date (bool, optional): Remove the optional pick deadline.
+            leaderboard_archived (Optional[bool], optional): Mark ended push pages as condensed into one archive post.
+            leaderboard_archive_message_id (Optional[str], optional): Discord message id of the archive post.
         """
 
         game = self.get_game(game_id) # Error will be thrown if game can't be found, so anything returned is a game
@@ -562,6 +564,8 @@ class Backend:
                 leaderboard_message_id = 'NULL' if clear_leaderboard_message else leaderboard_message_id,
                 top_roles_applied = int(top_roles_applied) if top_roles_applied is not None else None,
                 leaderboard_final_pushed = int(leaderboard_final_pushed) if leaderboard_final_pushed is not None else None,
+                leaderboard_archived = int(leaderboard_archived) if leaderboard_archived is not None else None,
+                leaderboard_archive_message_id = leaderboard_archive_message_id,
                 last_updated = _iso8601()
             )
         except ValueError as e: # Raised when Constraint check fails
@@ -859,6 +863,7 @@ class Backend:
         resp = self.sql.get(
             table='staged_corporate_actions',
             filters={'trade_date': trade_date},
+            order={'staged_id': 'ASC'},
         )
         if resp.status != 'success' or not isinstance(resp.result, tuple):
             return []
@@ -1608,6 +1613,34 @@ class Backend:
             game
             for game in games
             if game.template_id is not None and not game.leaderboard_final_pushed
+        )
+
+    def get_games_pending_leaderboard_archive(
+        self,
+        today: date,
+        *,
+        hold_days: int = 7,
+    ) -> tuple[dtv.Game, ...]:
+        """Ended recurring games whose push pages are due to be condensed."""
+        try:
+            games = self.get_many_games(
+                include_public=True,
+                include_private=True,
+                include_open=False,
+                include_active=False,
+                include_ended=True,
+            )
+        except LookupError:
+            return ()
+        return tuple(
+            game
+            for game in games
+            if game.template_id is not None
+            and game.leaderboard_final_pushed
+            and not game.leaderboard_archived
+            and game.leaderboard_message_id
+            and game.end_date is not None
+            and game.end_date + timedelta(days=hold_days) <= today
         )
 
 

@@ -15,13 +15,20 @@ SQLite schema versions match `db_schema.db_ver`. **Beta** began with [PR #162](h
 - `scripts/apply_missed_splits_2026_10_12.py` — one-off NXGL/NIVF reverse splits for 2026-10-12 (DB marker + per-pick applied keys; broad pick search + diagnostics when empty)
 - `scripts/apply_missed_split_nivf_2026_10_23.py` — one-off NIVF 1:8 reverse split for 2026-10-23 (includes picks already badged from Oct 12)
 - `/stock-leaderboard` lists priced stock picks as text, 10 per page. Same-ticker picks within 0.5 percentage points share one row and drop the fund label
+- `/game-stats` (moderators only) downloads a CSV of every stock pick in a game; `game_id` defaults to the live recurring game
+- `/leaderboard` has a **Fund leaderboard** button next to Share that swaps to the fund performance image (cached) and back via **Return to leaderboard**
+- Ended recurring games keep their page images and fund embed for 7 days, then condense into one message with all page images, the fund image, and a small summary embed (top 3 players and top fund). Schema 0.2.9 adds `leaderboard_archived` / `leaderboard_archive_message_id`; games already ended at migration time are marked archived and left untouched
+- `scripts/repair_pasg_rmtx_merger.py` — one-off move of PASG picks to RMTX after the 2026-11-25 1:6 reverse split + symbol change (dry-run by default; never re-applies the split)
 
 ### Changed
 
 - Custom-game slash commands (`/create-game`, `/create-game-advanced`, `/invite`, `/manage-game`, `/delete-game`, `/manage-pending`, `/kick-player`) default to administrator-only in Discord Integrations so `@everyone` does not see them
 - `/help` lists those custom-game commands only for moderators
-- Fund join prompts state that the choice is cosmetic and does not change picks or chances of winning
+- Fund join prompts state that the choice is permanent; "cosmetic" wording removed
+- Join and fund-selection confirmations point players to #stock-game to run `/buy-stock`
 - `/leaderboard` accepts an optional autofilled `fund` filter, including Independent
+- Push leaderboard images fold 2+ players with no owned picks into one tied row (e.g. `6–45. Name`, tiebreaker = earliest join) listing the rest in the holdings area; `/leaderboard` is unchanged
+- Same-day splits stage in `ex_date` order and staged actions apply in staging order
 
 ### Fixed
 
@@ -31,6 +38,7 @@ SQLite schema versions match `db_schema.db_ver`. **Beta** began with [PR #162](h
 - Corporate-action splits skip picks bought on/after Alpaca `ex_date` so post-split purchases are not divided again; staging logs split symbols
 - Corporate-action staging runs after game status refresh, includes started `open` games, re-stages at 9:30 before apply, and warns when owned picks exist but no game matched
 - Multiple reverse splits on the same pick: later splits stage and apply again (per CA id); portfolio badges accumulate (`1:4 · 1:8`) with wider layout on `/my-stocks`
+- Splits that carry an Alpaca `new_symbol` (e.g. PASG → RMTX) now move the pick to the new ticker and retire the old one, instead of leaving it on a frozen price
 
 ## [1.0.0] - 2026-08-30
 

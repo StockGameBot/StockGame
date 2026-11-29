@@ -43,6 +43,19 @@ def _spawn_game(fe, owner_id: int, template_id: int, *, name: str = "aff-game"):
     return fe.be.get_game(game_id)
 
 
+def test_fund_copy_drops_cosmetic_and_nudges_buy_stock():
+    from helpers.affiliation_views import AffiliationSelect
+    from helpers.affiliations import BUY_STOCK_CHANNEL_URL, buy_stock_nudge, fund_choice_prompt
+
+    assert "cosmetic" not in fund_choice_prompt("game #X").lower()
+    select = AffiliationSelect()
+    assert all(not (opt.description or "") for opt in select.options)
+    nudge = buy_stock_nudge()
+    assert "/buy-stock" in nudge
+    assert BUY_STOCK_CHANNEL_URL in nudge
+    assert BUY_STOCK_CHANNEL_URL.endswith("/1358170062762283119/1541448427257466960")
+
+
 def test_normalize_affiliation():
     assert normalize_affiliation(None) is None
     assert normalize_affiliation("none") is None
