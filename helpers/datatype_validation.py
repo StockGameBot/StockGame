@@ -60,6 +60,8 @@ class Game(BaseModel):
     leaderboard_message_id: Optional[str] = None
     top_roles_applied: bool = False
     leaderboard_final_pushed: bool = False
+    leaderboard_archived: bool = False
+    leaderboard_archive_message_id: Optional[str] = None
     datetime_created: datetime # YYYY-MM-DD HH:MM:SS
     last_updated: Optional[datetime] = Field(default=None, validation_alias=AliasChoices('datetime_updated', 'last_updated')) # YYYY-MM-DD HH:MM:SS
 

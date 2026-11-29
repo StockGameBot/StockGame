@@ -117,6 +117,11 @@ def _ca_list(ca_data: dict[str, list[dict[str, Any]]], *keys: str) -> list[dict[
     return out
 
 
+def _ca_sort_key(item: dict[str, Any]) -> tuple[str, str]:
+    """Stage same-day actions oldest ex_date first so share factors apply in order."""
+    return (str(item.get("ex_date") or item.get("process_date") or ""), str(item.get("id") or ""))
+
+
 def _stock_by_ticker(be: "Backend", symbol: str):
     from stocks import Backend as _B  # noqa: F401
 
@@ -292,7 +297,7 @@ def stage_corporate_actions(
     now = _iso8601()
     date_str = trade_date.isoformat()
 
-    for item in _ca_list(ca_data, "forward_splits"):
+    for item in sorted(_ca_list(ca_data, "forward_splits"), key=_ca_sort_key):
         symbol = item.get("symbol")
         ca_id = item.get("id")
         if not symbol or not ca_id:
@@ -314,6 +319,7 @@ def stage_corporate_actions(
                 "split_type": split_type,
                 "badge": format_split_badge(old_rate, new_rate, split_type),
                 "ex_date": ex_date.isoformat() if ex_date else None,
+                "new_symbol": split_new_symbol(item),
             }
         )
         picks = _owned_picks_for_stock(be, stock.id, trade_date=trade_date)
@@ -350,7 +356,7 @@ def stage_corporate_actions(
             len(picks),
         )
 
-    for item in _ca_list(ca_data, "reverse_splits"):
+    for item in sorted(_ca_list(ca_data, "reverse_splits"), key=_ca_sort_key):
         symbol = item.get("symbol")
         ca_id = item.get("id")
         if not symbol or not ca_id:
@@ -372,6 +378,7 @@ def stage_corporate_actions(
                 "split_type": split_type,
                 "badge": format_split_badge(old_rate, new_rate, split_type),
                 "ex_date": ex_date.isoformat() if ex_date else None,
+                "new_symbol": split_new_symbol(item),
             }
         )
         picks = _owned_picks_for_stock(be, stock.id, trade_date=trade_date)
@@ -542,7 +549,12 @@ def apply_staged_corporate_actions(
     *,
     phase: str = "all",
 ) -> ApplyReport:
-    """Apply staged corporate actions (``pre_price`` | ``post_price`` | ``all``)."""
+    """Apply staged corporate actions (``pre_price`` | ``post_price`` | ``all``).
+
+    Order within a trade date: name changes, then splits (``pre_price``; a split
+    carrying Alpaca ``new_symbol`` also moves the pick to that ticker), then
+    mergers / delistings (``post_price``, after fresh prices are loaded).
+    """
     start = time.perf_counter()
     report = ApplyReport()
     staged = be.get_staged_corporate_actions(trade_date.isoformat())
@@ -606,12 +618,14 @@ def apply_staged_corporate_actions(
                 continue
             badge = payload.get("badge", "")
             new_shares = pick.shares * share_factor
-            be.update_stock_pick(
-                pick_id=pick.id,
-                shares=new_shares,
-                event_label=merge_event_label(getattr(pick, "event_label", None), badge),
-            )
             stock = be.get_stock(int(row["stock_id"]))
+            label = merge_event_label(getattr(pick, "event_label", None), badge)
+            be.update_stock_pick(pick_id=pick.id, shares=new_shares, event_label=label)
+            new_symbol = payload.get("new_symbol")
+            if new_symbol and to_db_ticker(str(new_symbol)) != to_db_ticker(stock.ticker):
+                target = move_pick_to_symbol(be, gl, pick.id, stock, str(new_symbol), label)
+                if target is not None:
+                    report.split_tickers.add(target.ticker.upper())
             report.split_tickers.add(stock.ticker.upper())
             be.record_applied_corporate_action(
                 applied_key, action_type, stock.id, trade_date.isoformat()
@@ -732,3 +746,57 @@ def apply_staged_corporate_actions(
 def _ensure_stock(gl: "GameLogic", ticker: str):
     resolved = gl.find_stock(ticker)
     return gl.be.get_stock(resolved)
+
+
+def split_new_symbol(item: dict[str, Any]) -> Optional[str]:
+    """Alpaca's post-split ticker when a split also changes the symbol (else None)."""
+    new_sym = item.get("new_symbol")
+    old_sym = item.get("symbol")
+    if not new_sym or not old_sym:
+        return None
+    if to_db_ticker(str(new_sym)) == to_db_ticker(str(old_sym)):
+        return None
+    return to_db_ticker(str(new_sym))
+
+
+def move_pick_to_symbol(
+    be: "Backend",
+    gl: Optional["GameLogic"],
+    pick_id: int,
+    old_stock: Any,
+    new_symbol: str,
+    current_label: Optional[str],
+    *,
+    target_stock: Any = None,
+):
+    """Re-point a pick from ``old_stock`` to ``new_symbol`` and retire the old ticker.
+
+    Returns the target stock row, or None when the move could not be made
+    (e.g. the player already owns the new ticker in this game).
+    """
+    target = target_stock
+    if target is None:
+        target = _stock_by_ticker(be, new_symbol)
+    if target is None and gl is not None:
+        try:
+            target = _ensure_stock(gl, new_symbol)
+        except Exception:
+            logger.exception("Could not resolve new symbol %s for pick %s", new_symbol, pick_id)
+            return None
+    if target is None:
+        return None
+    label = merge_event_label(current_label, format_rename_badge(old_stock.ticker))
+    try:
+        be.update_stock_pick(pick_id=pick_id, stock_id=int(target.id), event_label=label)
+        moved = int(be.get_stock_pick(pick_id).stock_id) == int(target.id)
+    except Exception:
+        logger.exception("Error moving pick %s to %s", pick_id, target.ticker)
+        moved = False
+    if not moved:
+        logger.error(
+            "Could not move pick %s from %s to %s", pick_id, old_stock.ticker, target.ticker,
+        )
+        return None
+    be.set_stock_trade_status(int(old_stock.id), "merged")
+    logger.warning("Moved pick %s from %s to %s", pick_id, old_stock.ticker, target.ticker)
+    return target

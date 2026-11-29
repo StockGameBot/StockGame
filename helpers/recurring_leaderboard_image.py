@@ -308,7 +308,7 @@ class RecurringLeaderboardImageGenerator:
         draw.rectangle([0, y, self.width, y + block_h], fill=row_bg)
 
         place = int(player.get("rank") or idx + 1)
-        rank = f"{place}."
+        rank = f"{player.get('rank_label') or place}."
         rank_x = 18
         rank_w = self._width(rank, self.fonts["name"])
         name_cy = y + NAME_LINE_TOP + NAME_LINE_HEIGHT // 2
@@ -368,6 +368,15 @@ class RecurringLeaderboardImageGenerator:
         )
 
         grid_width = self.width - self.panel_width - 36
+        if player.get("rank_label"):
+            self._draw_nonbuyer_names(
+                draw,
+                self.panel_width + 18,
+                y + 10,
+                grid_width,
+                list(player.get("nonbuyer_names") or []),
+            )
+            return y + block_h
         chip_w = (grid_width - CHIP_GAP * (self.chips_per_row - 1)) // self.chips_per_row
         for index, pick in enumerate(picks):
             row, col = divmod(index, self.chips_per_row)
@@ -380,6 +389,56 @@ class RecurringLeaderboardImageGenerator:
                 pick,
             )
         return y + block_h
+
+    def nonbuyer_lines(self, names: List[str], max_width: float, max_lines: int = 4) -> List[str]:
+        """Comma-joined names wrapped to ``max_lines``; overflow ends with ``+N more``."""
+        font = self.fonts["text"]
+        for shown in range(len(names), -1, -1):
+            text = ", ".join(names[:shown])
+            hidden = len(names) - shown
+            if hidden:
+                text = f"{text}, +{hidden} more" if text else f"+{hidden} more"
+            lines = self._wrap_all(text, font, max_width)
+            if len(lines) <= max_lines:
+                return lines
+        return []
+
+    def _wrap_all(self, text: str, font: Any, max_width: float) -> List[str]:
+        lines: List[str] = []
+        current = ""
+        for word in text.split():
+            candidate = f"{current} {word}".strip()
+            if self._width(candidate, font) <= max_width or not current:
+                current = candidate
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return [self._truncate(line, font, max_width) for line in lines]
+
+    def _draw_nonbuyer_names(
+        self,
+        draw: ImageDraw.ImageDraw,
+        x: int,
+        y: int,
+        w: int,
+        names: List[str],
+    ) -> None:
+        """Tied non-buyers in tiebreaker order, shown where holdings chips would be."""
+        draw.text(
+            (x, y),
+            "No buys yet · tied (in tiebreaker order)",
+            fill=self.colors["muted"],
+            font=self.fonts["small"],
+        )
+        for i, line in enumerate(self.nonbuyer_lines(names, w)):
+            draw.text(
+                (x, y + 20 + i * 22),
+                line,
+                fill=self.colors["text"],
+                font=self.fonts["text"],
+            )
 
     def _draw_stat_box(
         self,

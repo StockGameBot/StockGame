@@ -23,6 +23,8 @@ import pytz
 # from helpers.final_standings_podium import get_podium_generator
 from helpers.recurring_leaderboard_image import get_recurring_generator
 from helpers.affiliations import (
+    AFFILIATION_DISPLAY,
+    INDEPENDENT_KEY,
     aggregate_affiliation_stats,
     format_dollar_gain,
 )
@@ -220,13 +222,18 @@ def collect_push_players(fe, game) -> tuple[list[dict], list[dict]]:
     return players, owned_pcts
 
 
-def _top_three_players(players: list[dict]) -> list[dict]:
-    top3: list[dict] = []
-    for index, player in enumerate(players[:3], start=1):
+def ranked_top_players(players: list[dict], count: int = 3) -> list[dict]:
+    """First ``count`` players in standings order, each tagged with ``rank``."""
+    top: list[dict] = []
+    for index, player in enumerate(players[:count], start=1):
         row = dict(player)
         row["rank"] = index
-        top3.append(row)
-    return top3
+        top.append(row)
+    return top
+
+
+def _top_three_players(players: list[dict]) -> list[dict]:
+    return ranked_top_players(players, 3)
 
 
 # def _download_avatar(url: str) -> Optional[Image.Image]:
@@ -309,6 +316,61 @@ def serialize_leaderboard_message_ids(message_ids: list[str]) -> Optional[str]:
     return ",".join(cleaned) if cleaned else None
 
 
+def is_push_nonbuyer(player: dict) -> bool:
+    """True when the row has a pick list but no owned holding yet."""
+    if "picks" not in player:
+        return False
+    return not any((pick.get("status") or "owned") == "owned" for pick in player.get("picks") or [])
+
+
+def _joined_sort_key(player: dict) -> tuple[str, int]:
+    joined = player.get("joined")
+    stamp = joined.isoformat() if isinstance(joined, datetime) else str(joined or "")
+    return (stamp, int(player.get("user_id") or 0))
+
+
+def rank_push_rows(players: list[dict]) -> list[dict]:
+    """Assign standings ranks, folding 2+ non-buyers into one tied band row.
+
+    The band sits where the first non-buyer appeared, is labelled ``start–end``,
+    shows the tiebreaker winner (earliest join, then user id) as its name, and
+    lists the other non-buyers in tiebreaker order under ``nonbuyer_names``.
+    """
+    nonbuyers = [player for player in players if is_push_nonbuyer(player)]
+    if len(nonbuyers) < 2:
+        ranked = []
+        for index, player in enumerate(players, start=1):
+            row = dict(player)
+            row["rank"] = index
+            ranked.append(row)
+        return ranked
+
+    ordered = sorted(nonbuyers, key=_joined_sort_key)
+    band_inserted = False
+    ranked: list[dict] = []
+    place = 1
+    for player in players:
+        if is_push_nonbuyer(player):
+            if band_inserted:
+                continue
+            band_inserted = True
+            row = dict(ordered[0])
+            row["rank"] = place
+            row["rank_label"] = f"{place}–{place + len(ordered) - 1}"
+            row["nonbuyer_names"] = [
+                str(other.get("display_name") or f"ID({other.get('user_id')})")
+                for other in ordered[1:]
+            ]
+            ranked.append(row)
+            place += len(ordered)
+            continue
+        row = dict(player)
+        row["rank"] = place
+        ranked.append(row)
+        place += 1
+    return ranked
+
+
 def chunk_push_players(
     players: list[dict],
     *,
@@ -360,6 +422,8 @@ def fingerprint_image_rows(
                 "days_in_first": int(player.get("days_in_first") or 0),
                 "affiliation": player.get("affiliation"),
                 "picks": picks_payload,
+                "rank_label": player.get("rank_label"),
+                "nonbuyer_names": list(player.get("nonbuyer_names") or []),
             }
         )
     payload = {
@@ -372,13 +436,8 @@ def fingerprint_image_rows(
 
 
 def fingerprint_push_pages(game, players: list[dict]) -> str:
-    """Fingerprint for a full push (top 20, ranked across pages)."""
-    ranked: list[dict] = []
-    for page_index, page in enumerate(chunk_push_players(players)):
-        for offset, player in enumerate(page):
-            row = dict(player)
-            row["rank"] = page_index * PUSH_PAGE_SIZE + offset + 1
-            ranked.append(row)
+    """Fingerprint for a full push (top 20 rows, ranked across pages)."""
+    ranked = [row for page in chunk_push_players(rank_push_rows(players)) for row in page]
     return fingerprint_image_rows(game.id, game.name, ranked)
 
 
@@ -430,12 +489,7 @@ def render_push_pages(
     images: list[BytesIO] = []
     png_bytes: list[bytes] = []
 
-    for page_index, page in enumerate(chunk_push_players(players)):
-        ranked_page: list[dict] = []
-        for offset, player in enumerate(page):
-            row = dict(player)
-            row["rank"] = page_index * PUSH_PAGE_SIZE + offset + 1
-            ranked_page.append(row)
+    for ranked_page in chunk_push_players(rank_push_rows(players)):
         buf = generator.create_image(
             game_data,
             ranked_page,
@@ -721,6 +775,201 @@ async def push_or_edit_join_announcement(
     return serialized
 
 
+async def _gather_push_inputs(
+    fe,
+    game,
+    template,
+    guild: Optional[discord.Guild],
+    name_resolver: Optional[Callable[[int, Optional[discord.Guild]], Awaitable[str]]],
+) -> tuple[list[dict], list[dict], bool, Optional[dict[str, dict[str, float]]]]:
+    """Players (with live names), owned pick pcts, and fund stats for one game."""
+    players, owned_pcts = await asyncio.to_thread(collect_push_players, fe, game)
+    if name_resolver is not None:
+        for player in players:
+            try:
+                player["display_name"] = await name_resolver(int(player["user_id"]), guild)
+            except Exception:
+                logger.debug("Name lookup failed for user %s", player["user_id"])
+    affiliations_on = bool(getattr(template, "affiliations_enabled", False))
+    affiliation_stats = None
+    if affiliations_on:
+        try:
+            participants = await asyncio.to_thread(
+                fe.be.get_many_participants,
+                game_id=game.id,
+                status="active",
+            )
+        except LookupError:
+            participants = ()
+        affiliation_stats = aggregate_affiliation_stats(participants, float(game.start_money))
+    return players, owned_pcts, affiliations_on, affiliation_stats
+
+
+async def _resolve_push_channel(bot: discord.Client, channel_id: int) -> Optional[discord.TextChannel]:
+    channel = bot.get_channel(channel_id)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(channel_id)
+        except Exception as exc:
+            logger.warning("Cannot fetch push channel %s: %s", channel_id, exc)
+            return None
+    if not isinstance(channel, discord.TextChannel):
+        logger.warning("Push channel %s is not a text channel", channel_id)
+        return None
+    return channel
+
+
+ARCHIVE_HOLD_DAYS = 7
+_ORDINALS = ("1st", "2nd", "3rd")
+
+
+def top_fund_line(affiliation_stats: Optional[dict[str, dict[str, float]]]) -> Optional[str]:
+    """``"<Fund> · +1.23%"`` for the best-performing non-Independent fund with members."""
+    if not affiliation_stats:
+        return None
+    candidates = [
+        (key, stats)
+        for key, stats in affiliation_stats.items()
+        if key != INDEPENDENT_KEY and int(stats.get("members", 0) or 0) > 0
+    ]
+    if not candidates:
+        return None
+    key, stats = max(candidates, key=lambda item: float(item[1].get("percent", 0) or 0))
+    label = AFFILIATION_DISPLAY.get(key, key)
+    return f"{label} · {float(stats.get('percent', 0) or 0):+.2f}%"
+
+
+def build_archive_embed(
+    game,
+    top_players: list[dict],
+    affiliation_stats: Optional[dict[str, dict[str, float]]] = None,
+) -> discord.Embed:
+    """Compact embed for the condensed ended-game leaderboard post."""
+    lines = ["Full rankings attached (places 1–20 + fund leaderboard)."]
+    standings: list[str] = []
+    for ordinal, player in zip(_ORDINALS, top_players):
+        value = float(player.get("current_value") or 0)
+        pct = float(player.get("change_percent") or 0)
+        standings.append(
+            f"**{ordinal}** — {player.get('display_name')} · ${value:,.2f} ({pct:+.2f}%)"
+        )
+    fund = top_fund_line(affiliation_stats)
+    if fund:
+        standings.append(f"**Top fund** — {fund}")
+    if standings:
+        lines.append("")
+        lines.extend(standings)
+    embed = discord.Embed(
+        title=f"📦 {game.name} ({game.id})",
+        description="\n".join(lines),
+        color=discord.Color.dark_grey(),
+    )
+    footer = f"Game ID {game.id}"
+    if getattr(game, "end_date", None):
+        footer += f" · Ended {game.end_date}"
+    embed.set_footer(text=footer)
+    return embed
+
+
+async def archive_game_leaderboard(
+    *,
+    channel: discord.TextChannel,
+    game,
+    template,
+    fe,
+    name_resolver: Optional[Callable[[int, Optional[discord.Guild]], Awaitable[str]]] = None,
+) -> Optional[str]:
+    """Post one message with all final push PNGs, then delete the per-page messages."""
+    players, owned_pcts, affiliations_on, affiliation_stats = await _gather_push_inputs(
+        fe, game, template, channel.guild, name_resolver,
+    )
+    _embed, images, affiliation_image, _fp, _hit = await asyncio.to_thread(
+        render_push_pages,
+        game,
+        players,
+        owned_pcts,
+        affiliations_enabled=affiliations_on,
+        affiliation_stats=affiliation_stats,
+    )
+    files: list[discord.File] = []
+    for index, image in enumerate(images, start=1):
+        image.seek(0)
+        files.append(discord.File(image, filename=f"leaderboard_{index}.png"))
+    if affiliation_image is not None:
+        affiliation_image.seek(0)
+        files.append(discord.File(affiliation_image, filename=AFFILIATION_IMAGE_FILENAME))
+    embed = build_archive_embed(
+        game,
+        ranked_top_players(players),
+        affiliation_stats if affiliations_on else None,
+    )
+    try:
+        sent = await channel.send(embed=embed, files=files)
+    except Exception as exc:
+        logger.warning("Leaderboard archive send failed for game %s: %s", game.id, exc)
+        return None
+
+    for message_id in parse_leaderboard_message_ids(getattr(game, "leaderboard_message_id", None)):
+        await _delete_message_quiet(channel, message_id)
+    await asyncio.to_thread(
+        fe.be.update_game,
+        game_id=game.id,
+        clear_leaderboard_message=True,
+        leaderboard_archived=True,
+        leaderboard_archive_message_id=str(sent.id),
+    )
+    logger.info("Archived leaderboard for game %s into message %s", game.id, sent.id)
+    return str(sent.id)
+
+
+async def archive_ended_leaderboards(
+    bot: discord.Client,
+    fe,
+    name_resolver: Optional[Callable[[int, Optional[discord.Guild]], Awaitable[str]]] = None,
+    *,
+    today=None,
+) -> int:
+    """Condense ended recurring push pages ``ARCHIVE_HOLD_DAYS`` after ``end_date``."""
+    today = today or _et_now().date()
+    try:
+        games = await asyncio.to_thread(
+            fe.be.get_games_pending_leaderboard_archive,
+            today,
+            hold_days=ARCHIVE_HOLD_DAYS,
+        )
+    except Exception:
+        logger.exception("Could not load games pending leaderboard archive")
+        return 0
+    archived = 0
+    for game in games:
+        try:
+            template = await asyncio.to_thread(fe.be.get_game_template, game.template_id)
+        except LookupError:
+            template = None
+        if template is None or not template.leaderboard_channel_id:
+            await asyncio.to_thread(fe.be.update_game, game_id=game.id, leaderboard_archived=True)
+            continue
+        channel = await _resolve_push_channel(bot, int(template.leaderboard_channel_id))
+        if channel is None:
+            continue
+        me = channel.guild.me if channel.guild else None
+        if me is None or not bot_can_push_to_channel(channel, me):
+            logger.warning("Missing permissions to archive leaderboard for game %s", game.id)
+            continue
+        try:
+            if await archive_game_leaderboard(
+                channel=channel,
+                game=game,
+                template=template,
+                fe=fe,
+                name_resolver=name_resolver,
+            ):
+                archived += 1
+        except Exception:
+            logger.exception("Leaderboard archive failed for game %s", game.id)
+    return archived
+
+
 async def push_all_recurring_leaderboards(
     bot: discord.Client,
     fe,
@@ -754,15 +1003,8 @@ async def push_all_recurring_leaderboards(
         if not template.push_leaderboard or not template.leaderboard_channel_id:
             continue
         channel_id = int(template.leaderboard_channel_id)
-        channel = bot.get_channel(channel_id)
+        channel = await _resolve_push_channel(bot, channel_id)
         if channel is None:
-            try:
-                channel = await bot.fetch_channel(channel_id)
-            except Exception as exc:
-                logger.warning("Cannot fetch push channel %s: %s", channel_id, exc)
-                continue
-        if not isinstance(channel, discord.TextChannel):
-            logger.warning("Push channel %s is not a text channel", channel_id)
             continue
         guild = channel.guild
         me = guild.me if guild else None
@@ -784,28 +1026,9 @@ async def push_all_recurring_leaderboards(
                     fe=fe,
                 )
                 continue
-            players, owned_pcts = await asyncio.to_thread(collect_push_players, fe, game)
-            if name_resolver is not None:
-                for player in players:
-                    try:
-                        player["display_name"] = await name_resolver(int(player["user_id"]), guild)
-                    except Exception:
-                        logger.debug("Name lookup failed for user %s", player["user_id"])
-            affiliations_on = bool(getattr(template, "affiliations_enabled", False))
-            affiliation_stats = None
-            if affiliations_on:
-                try:
-                    participants = await asyncio.to_thread(
-                        fe.be.get_many_participants,
-                        game_id=game.id,
-                        status="active",
-                    )
-                    affiliation_stats = aggregate_affiliation_stats(
-                        participants,
-                        float(game.start_money),
-                    )
-                except LookupError:
-                    affiliation_stats = aggregate_affiliation_stats([], float(game.start_money))
+            players, owned_pcts, affiliations_on, affiliation_stats = await _gather_push_inputs(
+                fe, game, template, guild, name_resolver,
+            )
             embed, images, affiliation_image, _fingerprint, cache_hit = await asyncio.to_thread(
                 render_push_pages,
                 game,

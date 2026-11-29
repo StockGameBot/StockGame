@@ -572,3 +572,168 @@ def test_second_reverse_split_same_month_stages_and_applies(be, mocker):
     assert be.is_corporate_action_applied(f"ca-nivf-oct12:pick:{picks[0].id}")
     assert be.is_corporate_action_applied(f"ca-nivf-oct23:pick:{picks[0].id}")
 
+
+def _owned_pick(be, ticker: str, shares: float, start_value: float = 1000.0):
+    be.add_stock(ticker, "nasdaq", f"{ticker} Inc")
+    stock = be.get_stock(ticker)
+    be.add_user(1, "discord", "player")
+    game_id = be.add_game(1, "G", "2026-11-01", starting_money=1000, total_picks=1)
+    be.update_game(game_id, status="active")
+    be.add_participant(1, game_id, force_active=True)
+    participant = be.get_many_participants(user_id=1, game_id=game_id)[0]
+    be.add_stock_pick(participant.id, stock.id)
+    pick = be.get_many_stock_picks(participant_id=participant.id)[0]
+    be.update_stock_pick(
+        pick_id=pick.id,
+        shares=shares,
+        start_value=start_value,
+        current_value=start_value,
+        status="owned",
+    )
+    return stock, pick
+
+
+def test_reverse_split_with_new_symbol_moves_pick_to_new_ticker(be, mocker):
+    from stocks import GameLogic
+
+    logic = GameLogic(be.sql.db)
+    old_stock, pick = _owned_pick(be, "PASG", 275.1)
+    be.add_stock("RMTX", "nasdaq", "Remetrix")
+    new_stock = be.get_stock("RMTX")
+
+    class FakeAlpaca:
+        configured = True
+
+        def fetch_corporate_actions_for_date(self, d):
+            return {
+                "reverse_splits": [
+                    {
+                        "id": "ca-pasg",
+                        "symbol": "PASG",
+                        "new_symbol": "RMTX",
+                        "old_rate": 6,
+                        "new_rate": 1,
+                        "ex_date": "2026-11-25",
+                    }
+                ]
+            }
+
+    trade = date(2026, 11, 25)
+    ca.stage_corporate_actions(be, FakeAlpaca(), trade, force_if_empty=True)
+    report = ca.apply_staged_corporate_actions(be, logic, trade, {}, phase="pre_price")
+
+    assert report.applied == 1
+    updated = be.get_stock_pick(pick.id)
+    assert updated.stock_id == new_stock.id
+    assert updated.shares == pytest.approx(45.85)
+    assert "1:6 Reverse Split" in updated.event_label
+    assert "Renamed from PASG" in updated.event_label
+    assert be.get_stock(old_stock.id).trade_status == "merged"
+    assert "RMTX" in report.split_tickers
+
+
+def test_split_new_symbol_ignores_same_ticker():
+    assert ca.split_new_symbol({"symbol": "ABC", "new_symbol": "ABC"}) is None
+    assert ca.split_new_symbol({"symbol": "ABC"}) is None
+    assert ca.split_new_symbol({"symbol": "PASG", "new_symbol": "rmtx"}) == "RMTX"
+
+
+def test_same_day_splits_stage_in_ex_date_order(be, mocker):
+    _owned_pick(be, "ZZZ", 1000.0)
+
+    class FakeAlpaca:
+        configured = True
+
+        def fetch_corporate_actions_for_date(self, d):
+            return {
+                "reverse_splits": [
+                    {"id": "b", "symbol": "ZZZ", "old_rate": 10, "new_rate": 1, "ex_date": "2026-11-25"},
+                    {"id": "a", "symbol": "ZZZ", "old_rate": 2, "new_rate": 1, "ex_date": "2026-11-24"},
+                ]
+            }
+
+    ca.stage_corporate_actions(be, FakeAlpaca(), date(2026, 11, 25), force_if_empty=True)
+    staged = be.get_staged_corporate_actions("2026-11-25")
+    assert [row["alpaca_ca_id"] for row in staged] == ["a", "b"]
+
+
+def _load_pasg_script():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "repair_pasg_rmtx_merger.py"
+    spec = importlib.util.spec_from_file_location("repair_pasg_rmtx_merger", path)
+    module = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _pasg_ca_data(mod):
+    return {
+        "reverse_splits": [
+            {
+                "id": mod.EXPECTED_CA_ID,
+                "symbol": "PASG",
+                "new_symbol": "RMTX",
+                "old_rate": 6,
+                "new_rate": 1,
+                "ex_date": "2026-11-25",
+            }
+        ]
+    }
+
+
+def test_pasg_repair_moves_split_pick_without_resplitting(be):
+    mod = _load_pasg_script()
+    old_stock, pick = _owned_pick(be, "PASG", 45.85)
+    be.update_stock_pick(pick_id=pick.id, event_label="1:6 Reverse Split")
+    be.record_applied_corporate_action(
+        f"{mod.EXPECTED_CA_ID}:pick:{pick.id}", "reverse_split", old_stock.id, "2026-11-25",
+    )
+    be.add_stock("RMTX", "nasdaq", "Remetrix")
+    rmtx = be.get_stock("RMTX")
+
+    plans, warnings = mod.plan_repairs(be, _pasg_ca_data(mod))
+    assert not warnings
+    assert len(plans) == 1
+    assert plans[0].apply_split is False
+    assert plans[0].new_shares == pytest.approx(45.85)
+    lines = mod.verification_lines(plans, 23.635)
+    assert "PASG->RMTX" in lines[0] and "$1,083.66" in lines[0]
+
+    assert mod.apply_plans(be, plans, new_price=23.635) == 1
+    updated = be.get_stock_pick(pick.id)
+    assert updated.stock_id == rmtx.id
+    assert updated.shares == pytest.approx(45.85)
+    assert updated.current_value == pytest.approx(1083.66, abs=0.01)
+    assert updated.event_label == "1:6 Reverse Split · Renamed from PASG"
+    assert be.get_stock(old_stock.id).trade_status == "merged"
+    assert be.is_corporate_action_applied(mod.SCRIPT_MARKER)
+
+    again, _ = mod.plan_repairs(be, _pasg_ca_data(mod))
+    assert again == []
+
+
+def test_pasg_repair_badge_without_key_does_not_resplit(be):
+    mod = _load_pasg_script()
+    _, pick = _owned_pick(be, "PASG", 45.85)
+    be.update_stock_pick(pick_id=pick.id, event_label="1:6 Reverse Split")
+    plans, warnings = mod.plan_repairs(be, _pasg_ca_data(mod))
+    assert plans[0].apply_split is False
+    assert any("NOT re-splitting" in w for w in warnings)
+
+
+def test_pasg_repair_applies_missing_split(be):
+    mod = _load_pasg_script()
+    _, pick = _owned_pick(be, "PASG", 275.1)
+    be.add_stock("RMTX", "nasdaq", "Remetrix")
+    plans, _ = mod.plan_repairs(be, _pasg_ca_data(mod))
+    assert plans[0].apply_split is True
+    mod.apply_plans(be, plans)
+    updated = be.get_stock_pick(pick.id)
+    assert updated.shares == pytest.approx(45.85)
+    assert be.is_corporate_action_applied(f"{mod.EXPECTED_CA_ID}:pick:{pick.id}")
+

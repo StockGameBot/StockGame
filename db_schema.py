@@ -26,7 +26,7 @@ logger = logging.getLogger("DbSchema")
 # # (YYYY-MM-DD HH:MM:SS) objects should include 'datetime' in the key name
 # # (YYYY-MM-DD) objects should include 'date' in the key name
 
-db_ver = "0.2.8"  # Current schema version
+db_ver = "0.2.9"  # Current schema version
 
 # (from_version, to_version) -> migration function that mutates ``db_name`` in place.
 # When no entry matches a version jump, :func:`ensure_database` remakes empty.
@@ -255,6 +255,26 @@ def _migrate_0_2_7_to_0_2_8(db_name: str) -> None:
         conn.close()
 
 
+def _migrate_0_2_8_to_0_2_9(db_name: str) -> None:
+    """Ended-game leaderboard archive tracking."""
+    conn = sqlite3.connect(db_name)
+    try:
+        game_cols = {row[1] for row in conn.execute("PRAGMA table_info(games)")}
+        if "leaderboard_archived" not in game_cols:
+            conn.execute(
+                "ALTER TABLE games ADD COLUMN leaderboard_archived INTEGER NOT NULL DEFAULT 0"
+            )
+        if "leaderboard_archive_message_id" not in game_cols:
+            conn.execute(
+                "ALTER TABLE games ADD COLUMN leaderboard_archive_message_id TEXT DEFAULT NULL"
+            )
+        # Games that ended before archiving existed keep their messages as-is.
+        conn.execute("UPDATE games SET leaderboard_archived = 1 WHERE status = 'ended'")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 MIGRATIONS: dict[tuple[str, str], MigrationFn] = {
     ("0.2.1", "0.2.2"): _migrate_0_2_1_to_0_2_2,
     ("0.2.2", "0.2.3"): _migrate_0_2_2_to_0_2_3,
@@ -263,6 +283,7 @@ MIGRATIONS: dict[tuple[str, str], MigrationFn] = {
     ("0.2.5", "0.2.6"): _migrate_0_2_5_to_0_2_6,
     ("0.2.6", "0.2.7"): _migrate_0_2_6_to_0_2_7,
     ("0.2.7", "0.2.8"): _migrate_0_2_7_to_0_2_8,
+    ("0.2.8", "0.2.9"): _migrate_0_2_8_to_0_2_9,
 }
 
 
@@ -444,6 +465,10 @@ def create(db_name:str, upgrade:bool=True):
 
     # Changelog
 
+    ## [0.2.9] - 2026-11-29
+    ### Added
+    - ``leaderboard_archived``, ``leaderboard_archive_message_id`` on games
+
     ## [0.2.7] - 2026-08-26
     ### Added
     - ``affiliations_enabled`` on game_templates for recurring hedge-fund teams
@@ -593,6 +618,8 @@ def create(db_name:str, upgrade:bool=True):
         leaderboard_message_id TEXT DEFAULT NULL,             -- Comma-separated Discord message snowflakes for push page edits
         top_roles_applied INTEGER NOT NULL DEFAULT 0,         -- Recurring auto top-role processing done
         leaderboard_final_pushed INTEGER NOT NULL DEFAULT 0,  -- Final standings push sent
+        leaderboard_archived INTEGER NOT NULL DEFAULT 0,      -- Ended push pages condensed into one archive post
+        leaderboard_archive_message_id TEXT DEFAULT NULL,     -- Discord snowflake of the archive post
         datetime_created TEXT NOT NULL,                       -- ISO8601 (YYYY-MM-DD HH:MM:SS)
         last_updated TEXT DEFAULT NULL,                       -- ISO8601 (YYYY-MM-DD HH:MM:SS)
         

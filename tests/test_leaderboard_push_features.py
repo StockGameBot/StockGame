@@ -598,3 +598,88 @@ def test_bot_can_push_permissions():
     assert bot_can_push_to_channel(channel, me) is True
     perms.attach_files = False
     assert bot_can_push_to_channel(channel, me) is False
+
+
+def _push_row(user_id, pct, *, owned=True, joined="2026-11-01 10:00:00"):
+    picks = [{"ticker": "AAPL", "company": "Apple", "change_percent": pct, "status": "owned"}] if owned else []
+    return {
+        "user_id": user_id,
+        "display_name": f"P{user_id}",
+        "current_value": 10000 * (1 + pct / 100),
+        "change_dollars": 100 * pct,
+        "change_percent": pct,
+        "days_in_first": 0,
+        "joined": datetime.fromisoformat(joined),
+        "picks": picks,
+    }
+
+
+def test_rank_push_rows_folds_nonbuyers_into_one_band():
+    import helpers.leaderboard_push as lp
+
+    players = [_push_row(i, 10 - i) for i in range(1, 6)]
+    players += [
+        _push_row(100 + i, 0.0, owned=False, joined=f"2026-11-01 10:{59 - i:02d}:00")
+        for i in range(40)
+    ]
+    players += [_push_row(200, -5.0), _push_row(201, -8.0)]
+
+    ranked = lp.rank_push_rows(players)
+
+    assert [row["rank"] for row in ranked[:5]] == [1, 2, 3, 4, 5]
+    band = ranked[5]
+    assert band["rank_label"] == "6–45"
+    assert band["user_id"] == 139  # earliest join wins the tiebreak
+    assert band["nonbuyer_names"][0] == "P138"
+    assert len(band["nonbuyer_names"]) == 39
+    assert [(row["user_id"], row["rank"]) for row in ranked[6:]] == [(200, 46), (201, 47)]
+    assert sum(len(page) for page in chunk_push_players(ranked)) == 8
+
+
+def test_rank_push_rows_tiebreak_falls_back_to_user_id():
+    import helpers.leaderboard_push as lp
+
+    players = [_push_row(9, 0.0, owned=False), _push_row(3, 0.0, owned=False)]
+    band = lp.rank_push_rows(players)[0]
+    assert band["user_id"] == 3
+    assert band["rank_label"] == "1–2"
+    assert band["nonbuyer_names"] == ["P9"]
+
+
+def test_rank_push_rows_single_nonbuyer_stays_normal_row():
+    import helpers.leaderboard_push as lp
+
+    ranked = lp.rank_push_rows([_push_row(1, 2.0), _push_row(2, 0.0, owned=False)])
+    assert [row["rank"] for row in ranked] == [1, 2]
+    assert "rank_label" not in ranked[1]
+
+
+def test_rank_push_rows_pending_buy_only_counts_as_nonbuyer():
+    import helpers.leaderboard_push as lp
+
+    a = _push_row(1, 0.0, owned=False)
+    a["picks"] = [{"ticker": "AAPL", "change_percent": 0, "status": "pending_buy"}]
+    b = _push_row(2, 0.0, owned=False)
+    assert lp.rank_push_rows([a, b])[0]["rank_label"] == "1–2"
+
+
+def test_nonbuyer_fingerprint_changes_with_band_names():
+    import helpers.leaderboard_push as lp
+
+    game = SimpleNamespace(id="G1", name="Game")
+    players = [_push_row(1, 0.0, owned=False), _push_row(2, 0.0, owned=False)]
+    first = lp.fingerprint_push_pages(game, players)
+    players[1]["display_name"] = "Renamed"
+    assert lp.fingerprint_push_pages(game, players) != first
+
+
+def test_nonbuyer_band_renders_and_overflows_with_more():
+    gen = RecurringLeaderboardImageGenerator()
+    names = [f"VeryLongDiscordName{i}" for i in range(60)]
+    lines = gen.nonbuyer_lines(names, 700)
+    assert 1 <= len(lines) <= 4
+    assert lines[-1].endswith("more")
+    band = _push_row(1, 0.0, owned=False)
+    band.update(rank=6, rank_label="6–45", nonbuyer_names=names)
+    buf = gen.create_image({"name": "G", "id": "G1"}, [band], target_n=1, show_title=False)
+    assert buf.getvalue()[:8] == b"\x89PNG\r\n\x1a\n"
