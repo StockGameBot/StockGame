@@ -5022,7 +5022,7 @@ async def logs(
     )
 
 
-@bot.tree.command(name="game-stats", description="Download a CSV of every stock pick in a game (Admin)")
+@bot.tree.command(name="game-stats", description="Download a CSV of every stock pick in a game")
 @app_commands.default_permissions()
 @app_commands.autocomplete(game_id=ac.leaderboard_games_autocomplete)
 @app_commands.describe(
@@ -5032,16 +5032,6 @@ async def game_stats_cmd(
     interaction: discord.Interaction,
     game_id: str | None = None,
 ):
-    if not is_moderator(interaction):
-        await interaction.response.send_message(
-            embed=simple_embed(
-                status='failed',
-                title='Not Allowed',
-                desc='Only moderators in the home server can export game stats.',
-            ),
-            ephemeral=True,
-        )
-        return
     await interaction.response.defer(ephemeral=True)
 
     if game_id:
